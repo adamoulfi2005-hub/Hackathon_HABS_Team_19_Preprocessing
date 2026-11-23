@@ -60,6 +60,9 @@ def main() -> None:
     p.add_argument("--participants", nargs="*")
     p.add_argument("--win", type=float, default=2.0, help="longueur des fenêtres (s)")
     p.add_argument("--sfreq", type=int, default=250, help="fréquence de sortie (Hz)")
+    p.add_argument("--step", type=float, default=None,
+                   help="pas entre deux fenêtres (s). Par défaut = --win (pas de chevauchement). "
+                        "Ex. --step 0.5 donne ~7 fenêtres par consigne de 5 s au lieu de 2")
     a = p.parse_args()
 
     load_bdf, labels = import_loader(a.repo), marker_labels(a.repo)
@@ -104,7 +107,7 @@ def main() -> None:
                     off = min(on + (ev["duration_s"] or 0), seg["duration_s"])
                     if on < 0 or on >= seg["duration_s"]:
                         continue
-                    for s in np.arange(on, off - a.win + 1e-9, a.win):
+                    for s in np.arange(on, off - a.win + 1e-9, a.step or a.win):
                         i = int(round(s * sf))
                         if i + n <= eeg.shape[1]:
                             X.append(eeg[:, i:i + n])
