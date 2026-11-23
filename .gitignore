@@ -3,3 +3,8 @@ out/
 .venv/
 __pycache__/
 *.pyc
+
+data/
+db/
+out/
+.venv/
