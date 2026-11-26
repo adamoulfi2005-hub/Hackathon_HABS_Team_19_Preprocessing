@@ -127,9 +127,13 @@ def prepare(df, win, durations, calib_src="repos_sans_cligner", P=None):
                 ref = P[g.index.to_numpy()]
                 m = np.nanmedian(ref, axis=0)
                 d = 1.4826 * np.nanmedian(np.abs(ref - m), axis=0)
-                d = np.clip(d, 1e-6, None)
+                # Plancher : un canal presque plat pendant la calibration (écart quasi nul) ferait exploser
+                # son score au moindre mouvement. On impose au moins 1/4 de l'écart médian des canaux.
+                d = np.maximum(d, 0.25 * np.nanmedian(d))
                 rows = np.flatnonzero(df["session"].to_numpy() == sess)
-                zc[rows] = np.nanmax((P[rows] - m) / d, axis=1)
+                # Agrégat robuste (90e percentile des canaux), comme ptp_p90 : quelques canaux anormaux ne
+                # suffisent pas à rejeter la fenêtre
+                zc[rows] = np.nanpercentile((P[rows] - m) / d, 90, axis=1)
             df[f"zc_{D}"] = zc
     return df
 
