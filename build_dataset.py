@@ -102,6 +102,7 @@ def main() -> None:
                     # Comme HABS : passe-bande 0,5-48 Hz à phase nulle (HABS : FIR style EEGLAB ;
                     # ici Butterworth d'ordre 4 aller-retour, approximation), puis référence moyenne (CAR)
                     sos = butter(4, [0.5, 48.0], btype="bandpass", fs=sf_in, output="sos")
+                    eeg = np.array(eeg, dtype=np.float64, copy=True)
                     ok = ~np.isnan(eeg).any(axis=1)
                     eeg[ok] = sosfiltfilt(sos, eeg[ok], axis=1)
                     eeg[ok] = eeg[ok] - eeg[ok].mean(axis=0, keepdims=True)
