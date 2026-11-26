@@ -69,10 +69,13 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--db", default="./db")
     ap.add_argument("--out", default="./results")
+    ap.add_argument("--source", default=None,
+                    help="ne traiter que db/windows_<SOURCE>.npz (ex. CURATED_filtre_auto) ; par défaut tout")
     args = ap.parse_args()
     os.makedirs(args.out, exist_ok=True)
 
-    npz_files = sorted(glob.glob(os.path.join(args.db, "windows_*.npz")))
+    pattern = f"windows_{args.source}.npz" if args.source else "windows_*.npz"
+    npz_files = sorted(glob.glob(os.path.join(args.db, pattern)))
     if not npz_files:
         raise SystemExit(f"Aucun windows_*.npz dans {args.db} : lancer build_dataset.py d'abord")
     for npz_path in npz_files:
