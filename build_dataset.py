@@ -26,7 +26,7 @@ from pathlib import Path
 
 import numpy as np
 import pandas as pd
-from scipy.signal import butter, resample_poly, sosfiltfilt, welch
+from scipy.signal import resample_poly, welch
 
 TASKS = ["artefact", "resting-state"]
 
@@ -66,20 +66,35 @@ def main() -> None:
                         "Ex. --step 0.5 donne ~7 fenêtres par consigne de 5 s au lieu de 2")
     p.add_argument("--filter", action="store_true",
                    help="reproduit le prétraitement HABS SANS l'ICA (Dataset paper, section Preprocessing) : "
-                        "T9/T10 exclues, passe-bande 0,5-48 Hz à phase nulle, re-référencement à la moyenne (CAR). "
-                        "Sorties suffixées _filtre")
+                        "T9/T10 exclues, passe-bande FIR 0,5-48 Hz (filtre MNE, réglages par défaut : firwin, "
+                        "fenêtre de Hamming, phase nulle), re-référencement à la moyenne (CAR). "
+                        "Sorties suffixées _filtre. Demande MNE (pip install mne)")
+    p.add_argument("--bad-auto", action="store_true",
+                   help="(avec --filter) détecte les canaux défectueux sur le resting-state de chaque session "
+                        "(écart-type robuste > 5x ou < 1/10 de la médiane des canaux) et les exclut de la "
+                        "référence moyenne et des scores (NaN). Sorties suffixées _filtre_auto")
     a = p.parse_args()
+    if a.bad_auto and not a.filter:
+        p.error("--bad-auto s'utilise avec --filter")
+    if a.filter:
+        try:
+            from mne.filter import filter_data
+        except ImportError:
+            p.error("--filter demande MNE pour reproduire le filtre FIR de HABS : pip install mne")
 
     load_bdf, labels = import_loader(a.repo), marker_labels(a.repo)
     X, meta, qc, ch_ref = [], [], [], None
     rates_in = {}  # fréquence d'origine -> nb d'enregistrements (diagnostic)
+    bad_by_session, bad_rows = {}, []  # canaux défectueux détectés (--bad-auto)
+    # Avec --bad-auto, le resting-state (sans consigne d'artefact) est lu en premier pour détecter les canaux
+    tasks = ["resting-state", "artefact"] if a.bad_auto else TASKS
     for pdir in sorted(d for d in (a.data / a.source).iterdir() if d.is_dir()):
         if a.participants and pdir.name not in a.participants:
             continue
         for mfile in sorted(pdir.glob("*_metadata.json")):
             m = json.loads(mfile.read_text())
             day = m["dataset_export"]["day"]
-            for task in TASKS:
+            for task in tasks:
                 seg = m["dataset_export"]["segments"].get(task)
                 if not seg or not (pdir / seg["file"]).exists():
                     continue
@@ -99,12 +114,29 @@ def main() -> None:
                 del df
 
                 if a.filter:
-                    # Comme HABS : passe-bande 0,5-48 Hz à phase nulle (HABS : FIR style EEGLAB ;
-                    # ici Butterworth d'ordre 4 aller-retour, approximation), puis référence moyenne (CAR)
-                    sos = butter(4, [0.5, 48.0], btype="bandpass", fs=sf_in, output="sos")
-                    eeg = np.array(eeg, dtype=np.float64, copy=True)
+                    # Comme HABS : passe-bande FIR 0,5-48 Hz à phase nulle, avec le filtre de MNE et ses
+                    # réglages par défaut (conçus pour imiter EEGLAB), puis référence moyenne (CAR).
+                    # Ainsi, la seule différence avec PREPROCESSED est l'ICA.
+                    eeg = np.array(eeg, dtype=np.float64, copy=True)  # pandas 3 renvoie un tableau en lecture seule
                     ok = ~np.isnan(eeg).any(axis=1)
-                    eeg[ok] = sosfiltfilt(sos, eeg[ok], axis=1)
+                    eeg[ok] = filter_data(eeg[ok], sfreq=sf_in, l_freq=0.5, h_freq=48.0, method="fir",
+                                          phase="zero", fir_window="hamming", fir_design="firwin",
+                                          verbose="ERROR")
+                    if a.bad_auto:
+                        key = (pdir.name, day)
+                        if key not in bad_by_session:  # 1er fichier de la session = resting-state si dispo
+                            centred = eeg - np.nanmedian(eeg, axis=1, keepdims=True)
+                            rstd = 1.4826 * np.nanmedian(np.abs(centred), axis=1)
+                            ref = np.nanmedian(rstd[ok])
+                            bad = ok & ((rstd > 5 * ref) | (rstd < ref / 10))
+                            bad_by_session[key] = [ch_ref[i] for i in np.flatnonzero(bad)]
+                            for i in np.flatnonzero(bad):
+                                bad_rows.append({"participant_id": pdir.name, "day": day, "detected_on": task,
+                                                 "channel": ch_ref[i], "robust_std_uV": float(rstd[i]),
+                                                 "ratio_to_median": float(rstd[i] / ref)})
+                        for c in bad_by_session[key]:
+                            eeg[ch_ref.index(c)] = np.nan
+                        ok = ~np.isnan(eeg).any(axis=1)
                     eeg[ok] = eeg[ok] - eeg[ok].mean(axis=0, keepdims=True)
 
                 q = channel_qc(np.nan_to_num(eeg), sf_in)
@@ -147,7 +179,13 @@ def main() -> None:
     n_nan = int(np.isnan(X).any(axis=2).any(axis=1).sum())
     if n_nan:
         print(f"{n_nan} fenêtres ont au moins un canal manquant (rempli de NaN)")
-    tag = a.source + ("_filtre" if a.filter else "")
+    tag = a.source + ("_filtre" if a.filter else "") + ("_auto" if a.bad_auto else "")
+    if a.bad_auto:
+        bad_df = pd.DataFrame(bad_rows, columns=["participant_id", "day", "detected_on", "channel",
+                                                 "robust_std_uV", "ratio_to_median"])
+        bad_df.to_csv(a.out / f"bad_channels_{tag}.csv", index=False)
+        print(f"Canaux défectueux exclus : {len(bad_df)} au total, sur {len(bad_by_session)} sessions "
+              f"({bad_df['channel'].value_counts().head(5).to_dict()})")
     np.savez_compressed(a.out / f"windows_{tag}.npz", X=X, ch_names=np.array(ch_ref), sfreq=sf)
     meta = pd.DataFrame(meta)
     meta.to_csv(a.out / f"windows_{tag}.csv", index=False)
