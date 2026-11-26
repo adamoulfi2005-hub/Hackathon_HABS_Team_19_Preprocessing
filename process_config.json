@@ -1,0 +1,18 @@
+{
+  "sources": [
+    "CURATED",
+    "PREPROCESSED"
+  ],
+  "participants": null,
+  "batch_size": 20,
+  "win": 2.0,
+  "step": 0.5,
+  "score": "ptp_p90",
+  "calibrations": [
+    "repos_sans_cligner",
+    "yeux_ouverts",
+    "yeux_fermes"
+  ],
+  "per_channel": true,
+  "time_budget_min": 50
+}

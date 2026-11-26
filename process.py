@@ -1,100 +1,194 @@
-"""The only file you need to change.
+"""Point d'entrée imposé par HABS : rejoue tout le pipeline de l'équipe 19.
 
-This one is the notebook's example feature, run over many recordings instead
-of one: load a resting-state recording with the dataset's own loader, take the
-Welch power spectrum of every electrode, and integrate 8-12 Hz to get absolute
-alpha power in uV^2. Explore in starting_notebooks/bdf_exploration.ipynb, then
-change this file -- it is the same computation, so the numbers agree.
+    process(data_dir, out_dir)
 
-It is a starting point, not a suggestion about what to study.
+data_dir est la racine du dataset (./sample en local, /data sur le GPU, en lecture seule).
+Tout ce qui est produit va dans out_dir :
+
+  out_dir/
+    results/features_<SOURCE>.csv        mesures de chaque fenêtre de 2 s
+    results/ptp_channels_<SOURCE>.npz    crête-à-crête de chaque canal (calibration par canal)
+    eval/<SOURCE>_<calib>/               sorties d'evaluate.py (summary.csv, figures...)
+    run_summary.json                     ce qui a tourné, combien de participants, durées
+    logs/                                sortie complète de chaque étape
+
+Pipeline, pour chaque source (CURATED filtré comme HABS sans ICA, puis PREPROCESSED) :
+  1. build_dataset.py  découpe les blocs artefact et resting-state en fenêtres de 2 s
+  2. features.py       calcule les mesures de chaque fenêtre
+  3. evaluate.py       compare seuil fixe et seuils calibrés (3 phases de calibration)
+
+Les participants sont traités par lots : build_dataset.py garde toutes les fenêtres en
+mémoire, ce qui ne tiendrait pas pour plusieurs centaines de participants. Chaque lot est
+découpé puis mesuré, ses fenêtres brutes sont supprimées, et seules les mesures
+(quelques Mo) sont gardées puis fusionnées.
+
+Réglages dans process_config.json (à la racine du repo). Sans ce fichier, valeurs par défaut.
+
+Test local : habs run --data ./sample --out ./out
 """
+from __future__ import annotations
 
+import json
+import shutil
+import subprocess
 import sys
+import time
 from pathlib import Path
 
 import numpy as np
 import pandas as pd
 
-#: The loader that comes with the notebook travels with your job, because
-#: `habs submit` uploads this repository. It reads the .record_map beside a
-#: recording, so it knows which of the 84 channels are electrodes and which
-#: are ECG, respiration, skin conductance or gaze -- and it puts the 166 Hz
-#: gaze samples on the same timeline as the 1 kHz signals.
-sys.path.insert(0, str(Path(__file__).resolve().parent / "starting_notebooks"))
-from bdf_loader import load_bdf  # noqa: E402
+REPO = Path(__file__).resolve().parent
 
-#: BDF headers do not agree on a unit. MNE wants volts.
-TO_VOLTS = {"V": 1.0, "mV": 1e-3, "uV": 1e-6, "µV": 1e-6, "μV": 1e-6, "nV": 1e-9}
-
-BAND = (8.0, 12.0)          # alpha
-RECORDINGS = 3              # raise it once you know how long yours take
-
-
-def alpha_power(bdf: Path) -> pd.DataFrame:
-    """Absolute alpha power per electrode, in uV^2. Notebook section 6."""
-    import mne
-    from scipy.integrate import trapezoid
-
-    raw, signals, channels = load_bdf(bdf)
-    electrodes = channels.loc[channels.mne_type == "eeg", "bdf_label"].tolist()
-    units = channels.set_index("bdf_label")["header_unit"].to_dict()
-    rate = float(raw.info["sfreq"])
-
-    volts = np.vstack([signals[ch].to_numpy() * TO_VOLTS[units[ch]] for ch in electrodes])
-    eeg = mne.io.RawArray(volts, mne.create_info(electrodes, rate, "eeg"), verbose="ERROR")
-
-    # A two-second window: long enough to resolve the alpha peak, short enough
-    # that Welch averages over many of them.
-    window = min(round(2 * rate), eeg.n_times)
-    spectrum = eeg.compute_psd(method="welch", fmin=0.5, fmax=min(48.0, rate / 2),
-                               n_fft=window, n_per_seg=window, n_overlap=window // 2,
-                               verbose=False)
-    psd, freqs = spectrum.get_data(return_freqs=True)
-    psd = psd * 1e12                                   # V^2/Hz -> uV^2/Hz
-    band = (freqs >= BAND[0]) & (freqs <= BAND[1])
-
-    return pd.DataFrame({
-        "channel": electrodes,
-        "alpha_uV2": trapezoid(psd[:, band], x=freqs[band], axis=1),
-        "seconds": eeg.n_times / rate,
-    })
+DEFAULTS = {
+    # Sources traitées, dans l'ordre. CURATED est filtré (--filter) comme HABS, sans l'ICA.
+    "sources": ["CURATED", "PREPROCESSED"],
+    # null = tous les participants qui ont un bloc artefact ; sinon un nombre ou une liste d'IDs
+    "participants": None,
+    "batch_size": 20,          # participants découpés à la fois (mémoire)
+    "win": 2.0,
+    "step": 0.5,
+    "score": "ptp_p90",
+    "calibrations": ["repos_sans_cligner", "yeux_ouverts", "yeux_fermes"],
+    "per_channel": True,       # ajoute la calibration par canal (--ptp-channels)
+    "time_budget_min": 50,     # au-delà, on n'ouvre plus de nouveau lot (job GPU limité à 1 h)
+}
 
 
+# ------------------------------------------------------------------ utilitaires
+def load_config() -> dict:
+    cfg = dict(DEFAULTS)
+    path = REPO / "process_config.json"
+    if path.exists():
+        cfg.update(json.loads(path.read_text()))
+    return cfg
+
+
+def run(cmd: list[str], log: Path) -> bool:
+    """Lance une étape, écrit sa sortie dans log, renvoie True si elle a réussi."""
+    print("  $", " ".join(str(c) for c in cmd), flush=True)
+    with open(log, "a") as f:
+        f.write("\n$ " + " ".join(str(c) for c in cmd) + "\n")
+        f.flush()
+        res = subprocess.run([str(c) for c in cmd], cwd=REPO, stdout=f, stderr=subprocess.STDOUT)
+    if res.returncode != 0:
+        print(f"  ÉCHEC (code {res.returncode}), voir {log}", flush=True)
+    return res.returncode == 0
+
+
+def participants_with_artefact(src_dir: Path) -> list[str]:
+    """Participants qui ont au moins un enregistrement du bloc artefact (les seuls évaluables)."""
+    return sorted(p.name for p in src_dir.iterdir()
+                  if p.is_dir() and any(p.glob("*_task-artefact_*.bdf")))
+
+
+def select(parts: list[str], wanted) -> list[str]:
+    if wanted is None:
+        return parts
+    if isinstance(wanted, int):
+        return parts[:wanted]
+    return [p for p in parts if p in set(wanted)]
+
+
+def merge_batches(batch_dirs: list[Path], tag: str, results: Path) -> int:
+    """Fusionne les mesures des lots. Les canaux peuvent différer d'un lot à l'autre
+    (build_dataset.py prend les canaux du premier participant du lot) : on aligne sur l'union."""
+    feats, mats, names = [], [], []
+    for d in batch_dirs:
+        csv, npz = d / f"features_{tag}.csv", d / f"ptp_channels_{tag}.npz"
+        if not csv.exists():
+            continue
+        feats.append(pd.read_csv(csv))
+        z = np.load(npz, allow_pickle=True)
+        mats.append(z["P"])
+        names.append([str(c) for c in z["ch_names"]])
+    if not feats:
+        return 0
+    all_ch = list(dict.fromkeys(c for n in names for c in n))
+    aligned = []
+    for P, n in zip(mats, names):
+        A = np.full((P.shape[0], len(all_ch)), np.nan, dtype=np.float32)
+        A[:, [all_ch.index(c) for c in n]] = P
+        aligned.append(A)
+    df = pd.concat(feats, ignore_index=True)
+    df.to_csv(results / f"features_{tag}.csv", index=False)
+    np.savez_compressed(results / f"ptp_channels_{tag}.npz",
+                        P=np.concatenate(aligned), ch_names=np.array(all_ch))
+    return df["participant_id"].nunique()
+
+
+# ------------------------------------------------------------------ pipeline
 def process(data_dir: Path, out_dir: Path) -> None:
-    """Read recordings from data_dir, write your results into out_dir.
+    t_start = time.time()
+    data_dir, out_dir = Path(data_dir), Path(out_dir)
+    cfg = load_config()
+    py = sys.executable
+    work, results, logs = out_dir / "work", out_dir / "results", out_dir / "logs"
+    for d in (work, results, logs):
+        d.mkdir(parents=True, exist_ok=True)
+    summary = {"config": cfg, "sources": {}}
+    print(f"Config : {json.dumps(cfg)}", flush=True)
 
-    data_dir is the dataset root, read-only and identical for every team:
-    data_dir/CURATED/P001/..., and on the platform also labels_train.csv,
-    markers.csv and participants_train.csv. Anything you write into out_dir
-    is kept.
+    for source in cfg["sources"]:
+        src_dir = data_dir / source
+        if not src_dir.is_dir():
+            print(f"\n[{source}] absent de {data_dir}, ignoré", flush=True)
+            continue
+        tag = source + ("_filtre" if source == "CURATED" else "")
+        parts = select(participants_with_artefact(src_dir), cfg["participants"])
+        print(f"\n[{tag}] {len(parts)} participant(s) avec un bloc artefact", flush=True)
+        info = {"participants_selected": len(parts), "batches_done": 0}
+        log = logs / f"{tag}.log"
 
-    The same code runs against sample/, which has the same layout.
-    """
-    # Named rather than globbed over everything. The dataset is 351 GB: the
-    # emotion-video recordings are 150-280 MB each, resting-state about 20.
-    recordings = sorted(data_dir.glob("CURATED/P*/P*_task-resting-state_*.bdf"))
-    print(f"{len(recordings)} resting-state recording(s) found; "
-          f"using up to {RECORDINGS}")
+        # 1-2. Découpage puis mesures, lot par lot
+        batch_dirs = []
+        bs = max(1, int(cfg["batch_size"]))
+        for b in range(0, len(parts), bs):
+            elapsed = (time.time() - t_start) / 60
+            if elapsed > cfg["time_budget_min"]:
+                print(f"  budget de {cfg['time_budget_min']} min atteint ({elapsed:.0f} min) : "
+                      f"arrêt après {info['batches_done']} lot(s)", flush=True)
+                info["stopped_on_time_budget"] = True
+                break
+            batch = parts[b:b + bs]
+            bdir = work / f"{tag}_lot{b // bs:03d}"
+            bdir.mkdir(parents=True, exist_ok=True)
+            print(f"  lot {b // bs + 1} : {batch[0]} à {batch[-1]} ({elapsed:.1f} min écoulées)", flush=True)
+            cmd = [py, "build_dataset.py", "--data", data_dir, "--out", bdir, "--source", source,
+                   "--win", cfg["win"], "--step", cfg["step"], "--participants", *batch]
+            if source == "CURATED":
+                cmd.append("--filter")
+            if not run(cmd, log):
+                continue
+            if not run([py, "features.py", "--db", bdir, "--out", bdir], log):
+                continue
+            for f in bdir.glob("windows_*.npz"):  # fenêtres brutes : lourdes et inutiles après les mesures
+                f.unlink()
+            batch_dirs.append(bdir)
+            info["batches_done"] += 1
 
-    per_channel, summary = [], []
-    for bdf in recordings[:RECORDINGS]:
-        table = alpha_power(bdf)
-        table.insert(0, "recording", bdf.stem)
-        per_channel.append(table)
+        n = merge_batches(batch_dirs, tag, results)
+        info["participants_in_features"] = n
+        if n == 0:
+            summary["sources"][tag] = info
+            continue
 
-        strongest = table.loc[table.alpha_uV2.idxmax()]
-        summary.append({
-            "recording": bdf.stem,
-            "participant": bdf.parent.name,
-            "seconds": round(float(table.seconds.iloc[0]), 1),
-            "electrodes": len(table),
-            "alpha_uV2_mean": float(table.alpha_uV2.mean()),
-            "strongest_channel": strongest.channel,
-            "strongest_uV2": float(strongest.alpha_uV2),
-        })
-        print(f"  {bdf.stem}: {summary[-1]['alpha_uV2_mean']:.1f} uV^2 mean, "
-              f"strongest {strongest.channel} at {strongest.alpha_uV2:.1f}")
+        # 3. Évaluation, une fois par phase de calibration
+        info["evaluations"] = {}
+        for calib in cfg["calibrations"]:
+            edir = out_dir / "eval" / f"{tag}_{calib}"
+            cmd = [py, "evaluate.py", "--features", results / f"features_{tag}.csv", "--out", edir,
+                   "--score", cfg["score"], "--calib", calib, "--win", cfg["win"]]
+            if cfg["per_channel"]:
+                cmd += ["--ptp-channels", results / f"ptp_channels_{tag}.npz"]
+            info["evaluations"][calib] = "ok" if run(cmd, logs / f"eval_{tag}_{calib}.log") else "échec"
+        summary["sources"][tag] = info
 
-    pd.DataFrame(summary).to_csv(out_dir / "alpha.tsv", sep="\t", index=False)
-    pd.concat(per_channel).to_csv(out_dir / "alpha_by_channel.tsv", sep="\t", index=False)
-    print(f"\nwrote alpha.tsv ({len(summary)} recordings) and alpha_by_channel.tsv")
+    shutil.rmtree(work, ignore_errors=True)
+    summary["minutes"] = round((time.time() - t_start) / 60, 1)
+    (out_dir / "run_summary.json").write_text(json.dumps(summary, indent=2, ensure_ascii=False))
+    print(f"\nTerminé en {summary['minutes']} min. Résumé : {out_dir / 'run_summary.json'}", flush=True)
+
+
+if __name__ == "__main__":  # python process.py <data_dir> <out_dir>, équivalent à habs run
+    process(Path(sys.argv[1]), Path(sys.argv[2]))
