@@ -102,12 +102,12 @@ def prepare(df, win, durations, calib_src="repos_sans_cligner", P=None):
 
     pool = df[df["kind"] == CALIB_SOURCES[calib_src]].copy()
     pool["t_rel"] = pool["t_start_s"] - pool.groupby("session")["t_start_s"].transform("min")
-    if calib_src != "repos_sans_cligner":
-        # Les fenêtres servant à calibrer ne doivent jamais être testées : on retire du test
-        # les max(D) premières secondes de cette phase, pour toutes les méthodes (mêmes négatifs partout)
-        max_d = max(float(d) for d in durations if d != "all")
-        used = pool.index[pool["t_rel"] + win <= max_d + 1e-9]
-        df.loc[used, "kind"] = "calibration_utilisee"
+    # Les fenêtres de calibration ne sont jamais testées. On retire toute fenêtre qui COMMENCE avant max(D) :
+    # avec un pas de 0,5 s, une fenêtre qui commence en D-1,5 s chevaucherait la calibration.
+    # Mêmes fenêtres retirées pour toutes les méthodes (mêmes négatifs partout).
+    max_d = max(float(d) for d in durations if d != "all")
+    used = pool.index[pool["t_rel"] < max_d - 1e-9]
+    df.loc[used, "kind"] = "calibration_utilisee"
 
     for D in durations:
         sub = pool if D == "all" else pool[pool["t_rel"] + win <= float(D) + 1e-9]
@@ -147,7 +147,7 @@ def methods_list(durations, per_channel=False):
 
 
 # ---------------------------------------------------------------- évaluation
-def evaluate(df, durations, alpha, per_channel=False):
+def evaluate(df, durations, alpha, per_channel=False, neg_kind="repos_ouvert"):
     participants = sorted(df["participant_id"].unique())
     demo = len(participants) < 2
     if demo:
@@ -158,7 +158,7 @@ def evaluate(df, durations, alpha, per_channel=False):
         train = df if demo else df[df["participant_id"] != p]
         test = df[df["participant_id"] == p]
         for name, col, fixed_thr in methods_list(durations, per_channel):
-            neg_train = train.loc[train["kind"] == "repos_ouvert", col].dropna()
+            neg_train = train.loc[train["kind"] == neg_kind, col].dropna()
             thr = fixed_thr if fixed_thr is not None else np.quantile(neg_train, 1 - alpha)
             t = test[test[col].notna()]
             if t.empty:
@@ -170,6 +170,8 @@ def evaluate(df, durations, alpha, per_channel=False):
                 "recall": pred[art].mean() if art.any() else np.nan,
                 "fpr_eyes_open": pred[t["kind"] == "repos_ouvert"].mean() if (t["kind"] == "repos_ouvert").any() else np.nan,
                 "fpr_eyes_closed": pred[t["kind"] == "repos_ferme"].mean() if (t["kind"] == "repos_ferme").any() else np.nan,
+                # repos « sans cligner ni bouger » non utilisé pour calibrer : des négatifs propres
+                "fpr_clean_rest": pred[t["kind"] == "calibration"].mean() if (t["kind"] == "calibration").any() else np.nan,
                 "n_artefact": int(art.sum()), "n_rest_open": int((t["kind"] == "repos_ouvert").sum()),
             })
             for lab, g in t[art].groupby("label"):
@@ -184,7 +186,7 @@ def summarise(per_part):
     for m, g in per_part.groupby("method", sort=False):
         # On ne compte que les participants qui ont des parasites à détecter (bloc artefact)
         row = {"method": m, "n_participants": g.dropna(subset=["recall"])["participant_id"].nunique()}
-        for metric in ["recall", "fpr_eyes_open", "fpr_eyes_closed"]:
+        for metric in ["recall", "fpr_eyes_open", "fpr_eyes_closed", "fpr_clean_rest"]:
             mean, lo, hi = bootstrap_ci(g[metric])
             row[f"{metric}_mean"], row[f"{metric}_ci_low"], row[f"{metric}_ci_high"] = mean, lo, hi
         # Différence appariée avec le meilleur seuil unique (même participant)
@@ -297,14 +299,16 @@ def main():
                     help="phase utilisée pour calibrer chaque personne")
     ap.add_argument("--ptp-channels", default=None,
                     help="results/ptp_channels_<SOURCE>.npz (de features.py) : ajoute la calibration PAR CANAL")
+    ap.add_argument("--negatives", default="yeux_ouverts", choices=["yeux_ouverts", "sans_cligner"],
+                    help="fenêtres sur lesquelles on règle les seuils (5 %% de faux positifs). sans_cligner = "
+                         "repos sans cligner non utilisé pour calibrer (négatifs propres, analyse de sensibilité ; "
+                         "utiliser --durations 5,10 pour en laisser assez)")
     ap.add_argument("--score", default="ptp_max",
                     help="colonne de features.py utilisée comme score : ptp_max (pire canal) ou ptp_p90 (robuste)")
     args = ap.parse_args()
     os.makedirs(args.out, exist_ok=True)
 
     durations = [int(d) for d in args.durations.split(",")]
-    if args.calib == "repos_sans_cligner":
-        durations += ["all"]
     raw = pd.read_csv(args.features)
     raw["score_raw"] = raw[args.score]
     P = None
@@ -312,7 +316,7 @@ def main():
         P = np.load(args.ptp_channels)["P"].astype(np.float64)
         if len(P) != len(raw):
             raise SystemExit("ptp_channels et features n'ont pas le même nombre de fenêtres")
-    print(f"Score utilisé : {args.score} | calibration : {args.calib} | par canal : {P is not None}")
+    print(f"Score : {args.score} | calibration : {args.calib} | négatifs : {args.negatives} | par canal : {P is not None}")
     df = prepare(raw, args.win, durations, args.calib, P)
     last = durations[-1]
 
@@ -322,7 +326,10 @@ def main():
           f"{n_cal} avec des données de calibration")
     print(df["kind"].value_counts().to_string())
 
-    per_part, per_type, demo = evaluate(df, durations, args.alpha, per_channel=P is not None)
+    neg_kind = "repos_ouvert" if args.negatives == "yeux_ouverts" else "calibration"
+    if (df["kind"] == neg_kind).sum() == 0:
+        raise SystemExit("Aucune fenêtre négative disponible : réduire --durations (ex. 5,10)")
+    per_part, per_type, demo = evaluate(df, durations, args.alpha, per_channel=P is not None, neg_kind=neg_kind)
     summary = summarise(per_part)
     per_part.to_csv(os.path.join(args.out, "metrics_by_participant.csv"), index=False)
     per_type.to_csv(os.path.join(args.out, "recall_by_type_by_participant.csv"), index=False)
@@ -339,7 +346,7 @@ def main():
 
     pd.set_option("display.width", 160)
     print("\n=== Résumé (moyenne sur participants, IC 95 % bootstrap) ===")
-    cols = ["method", "n_participants", "recall_mean", "fpr_eyes_open_mean", "fpr_eyes_closed_mean",
+    cols = ["method", "n_participants", "recall_mean", "fpr_eyes_open_mean", "fpr_eyes_closed_mean", "fpr_clean_rest_mean",
             "recall_diff_vs_M0opt", "diff_ci_low", "diff_ci_high"]
     print(summary[cols].round(3).to_string(index=False))
     print("\n=== Fenêtres poolées ===")
