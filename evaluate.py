@@ -17,9 +17,12 @@ Méthodes (score = amplitude crête-à-crête maximale sur les canaux, en µV) :
 Les seuils appris visent 5 % de faux positifs sur les négatifs des participants d'entraînement.
 Validation : leave-one-participant-out (on teste chaque participant avec un seuil appris sans lui).
 
-Usage : python evaluate.py --features results/features_PREPROCESSED.csv --out results/PREPROCESSED
+Usage : python evaluate.py --features results/features_CURATED.csv --out results/CURATED_p90 --score ptp_p90
+        (--score ptp_max = pire canal, sensible aux canaux défectueux ; ptp_p90 = 90e percentile des canaux)
 """
 import argparse
+import warnings
+warnings.filterwarnings("ignore", category=RuntimeWarning)  # canaux absents (NaN)
 import os
 
 import matplotlib
@@ -80,8 +83,16 @@ def bootstrap_ci(values, n_boot=5000, seed=0):
 
 
 # ---------------------------------------------------------------- préparation
-def prepare(df, win, durations):
-    df = df.copy()
+CALIB_SOURCES = {  # d'où viennent les secondes de calibration de chaque personne
+    "repos_sans_cligner": "calibration",  # resting-state, « Quiet rest without blinking or moving »
+    "yeux_ouverts": "repos_ouvert",       # début du repos yeux ouverts du bloc artefact
+    "yeux_fermes": "repos_ferme",         # début du repos yeux fermés du resting-state
+}
+
+
+def prepare(df, win, durations, calib_src="repos_sans_cligner", P=None):
+    """Ajoute les scores calibrés z_D (et zc_D par canal si P est fourni) pour chaque durée D."""
+    df = df.copy().reset_index(drop=True)
     df["session"] = df["participant_id"].astype(str) + "_" + df["day"].astype(str)
     df["kind"] = "autre"
     df.loc[(df["task"] == "artefact") & (df["label"] != REST_OPEN), "kind"] = "artefact"
@@ -89,33 +100,54 @@ def prepare(df, win, durations):
     df.loc[df["label"] == CLOSED, "kind"] = "repos_ferme"
     df.loc[df["label"] == CALIB, "kind"] = "calibration"
 
-    # Statistiques de calibration par session et par durée D
-    calib = df[df["kind"] == "calibration"].copy()
-    calib["t_rel"] = calib["t_start_s"] - calib.groupby("session")["t_start_s"].transform("min")
+    pool = df[df["kind"] == CALIB_SOURCES[calib_src]].copy()
+    pool["t_rel"] = pool["t_start_s"] - pool.groupby("session")["t_start_s"].transform("min")
+    if calib_src != "repos_sans_cligner":
+        # Les fenêtres servant à calibrer ne doivent jamais être testées : on retire du test
+        # les max(D) premières secondes de cette phase, pour toutes les méthodes (mêmes négatifs partout)
+        max_d = max(float(d) for d in durations if d != "all")
+        used = pool.index[pool["t_rel"] + win <= max_d + 1e-9]
+        df.loc[used, "kind"] = "calibration_utilisee"
+
     for D in durations:
-        name = f"z_{D}"
-        sub = calib if D == "all" else calib[calib["t_rel"] + win <= float(D) + 1e-9]
-        stats = sub.groupby("session")["ptp_max"].agg(
-            med="median",
-            mad=lambda x: 1.4826 * np.median(np.abs(x - np.median(x))),
-            n="size",
-        )
+        sub = pool if D == "all" else pool[pool["t_rel"] + win <= float(D) + 1e-9]
+        stats = sub.groupby("session")["score_raw"].agg(
+            med="median", mad=lambda x: 1.4826 * np.median(np.abs(x - np.median(x))), n="size")
         stats = stats[stats["n"] >= 3]
         med = df["session"].map(stats["med"])
         mad = df["session"].map(stats["mad"]).clip(lower=1e-6)
-        df[name] = (df["ptp_max"] - med) / mad
+        df[f"z_{D}"] = (df["score_raw"] - med) / mad
+        if P is not None:
+            # Calibration PAR CANAL : chaque électrode est comparée à son propre niveau normal,
+            # puis on garde l'électrode la plus anormale de la fenêtre
+            zc = np.full(len(df), np.nan)
+            for sess, g in sub.groupby("session"):
+                if len(g) < 3:
+                    continue
+                ref = P[g.index.to_numpy()]
+                m = np.nanmedian(ref, axis=0)
+                d = 1.4826 * np.nanmedian(np.abs(ref - m), axis=0)
+                d = np.clip(d, 1e-6, None)
+                rows = np.flatnonzero(df["session"].to_numpy() == sess)
+                zc[rows] = np.nanmax((P[rows] - m) / d, axis=1)
+            df[f"zc_{D}"] = zc
     return df
 
 
-def methods_list(durations):
-    meths = [(M0_FIXED, "ptp_max", 100.0), (M0_OPT, "ptp_max", None)]
-    meths += [(f"M1 calibré {D} s" if D != "all" else "M1 calibré (tout le repos)", f"z_{D}", None)
-              for D in durations]
+def m1_name(D):
+    return f"M1 calibré {D} s" if D != "all" else "M1 calibré (toute la phase)"
+
+
+def methods_list(durations, per_channel=False):
+    meths = [(M0_FIXED, "score_raw", 100.0), (M0_OPT, "score_raw", None)]
+    meths += [(m1_name(D), f"z_{D}", None) for D in durations]
+    if per_channel:
+        meths += [(m1_name(D).replace("M1 calibré", "M1 par canal"), f"zc_{D}", None) for D in durations]
     return meths
 
 
 # ---------------------------------------------------------------- évaluation
-def evaluate(df, durations, alpha):
+def evaluate(df, durations, alpha, per_channel=False):
     participants = sorted(df["participant_id"].unique())
     demo = len(participants) < 2
     if demo:
@@ -125,7 +157,7 @@ def evaluate(df, durations, alpha):
     for p in participants:
         train = df if demo else df[df["participant_id"] != p]
         test = df[df["participant_id"] == p]
-        for name, col, fixed_thr in methods_list(durations):
+        for name, col, fixed_thr in methods_list(durations, per_channel):
             neg_train = train.loc[train["kind"] == "repos_ouvert", col].dropna()
             thr = fixed_thr if fixed_thr is not None else np.quantile(neg_train, 1 - alpha)
             t = test[test[col].notna()]
@@ -150,7 +182,8 @@ def summarise(per_part):
     out = []
     ref = per_part[per_part["method"] == M0_OPT].set_index("participant_id")
     for m, g in per_part.groupby("method", sort=False):
-        row = {"method": m, "n_participants": g["participant_id"].nunique()}
+        # On ne compte que les participants qui ont des parasites à détecter (bloc artefact)
+        row = {"method": m, "n_participants": g.dropna(subset=["recall"])["participant_id"].nunique()}
         for metric in ["recall", "fpr_eyes_open", "fpr_eyes_closed"]:
             mean, lo, hi = bootstrap_ci(g[metric])
             row[f"{metric}_mean"], row[f"{metric}_ci_low"], row[f"{metric}_ci_high"] = mean, lo, hi
@@ -167,7 +200,7 @@ def summarise(per_part):
 # ---------------------------------------------------------------- figures
 def fig_thresholds(df, alpha, path):
     """Fig. 1 : seuil qui donnerait 5 % de faux positifs, participant par participant."""
-    own = df[df["kind"] == "repos_ouvert"].groupby("participant_id")["ptp_max"].quantile(1 - alpha)
+    own = df[df["kind"] == "repos_ouvert"].groupby("participant_id")["score_raw"].quantile(1 - alpha)
     fig, ax = plt.subplots(figsize=(6, 3.6))
     ax.hist(own.values, bins=min(20, max(5, len(own))), color="#4C72B0", edgecolor="white")
     ax.axvline(100, color="#C44E52", lw=2, label="Convention : 100 µV")
@@ -181,14 +214,14 @@ def fig_thresholds(df, alpha, path):
     return own
 
 
-def fig_pr(df, path):
+def fig_pr(df, path, zcol):
     """Fig. 2 : courbes précision-rappel, toutes fenêtres poolées, M0 (brut) vs M1 (calibré)."""
-    sub = df[df["kind"].isin(["artefact", "repos_ouvert"]) & df["z_all"].notna()]
+    sub = df[df["kind"].isin(["artefact", "repos_ouvert"]) & df[zcol].notna()]
     y = (sub["kind"] == "artefact").values
     fig, ax = plt.subplots(figsize=(5, 4))
     res = {}
-    for label, col, color in [("M0 : amplitude brute", "ptp_max", "#C44E52"),
-                              ("M1 : amplitude calibrée", "z_all", "#4C72B0")]:
+    for label, col, color in [("M0 : amplitude brute", "score_raw", "#C44E52"),
+                              ("M1 : amplitude calibrée", zcol, "#4C72B0")]:
         rec, prec, ap = pr_curve(y, sub[col].values)
         auc = roc_auc(y, sub[col].values)
         res[label] = {"PR_AUC": ap, "ROC_AUC": auc}
@@ -228,7 +261,7 @@ def fig_types(per_type, methods, path):
 def fig_calibration(summary, durations, path):
     """Fig. 4 : rappel et faux positifs en fonction de la durée de calibration."""
     num = [d for d in durations if d != "all"]
-    names = [f"M1 calibré {d} s" for d in num]
+    names = [m1_name(d) for d in num]
     s = summary.set_index("method")
     names = [n for n in names if n in s.index]
     if not names:
@@ -260,28 +293,47 @@ def main():
     ap.add_argument("--win", type=float, default=2.0, help="durée d'une fenêtre (s)")
     ap.add_argument("--alpha", type=float, default=0.05, help="taux de faux positifs visé")
     ap.add_argument("--durations", default="5,10,20,30", help="durées de calibration testées (s)")
+    ap.add_argument("--calib", default="repos_sans_cligner", choices=list(CALIB_SOURCES),
+                    help="phase utilisée pour calibrer chaque personne")
+    ap.add_argument("--ptp-channels", default=None,
+                    help="results/ptp_channels_<SOURCE>.npz (de features.py) : ajoute la calibration PAR CANAL")
+    ap.add_argument("--score", default="ptp_max",
+                    help="colonne de features.py utilisée comme score : ptp_max (pire canal) ou ptp_p90 (robuste)")
     args = ap.parse_args()
     os.makedirs(args.out, exist_ok=True)
 
-    durations = [int(d) for d in args.durations.split(",")] + ["all"]
-    df = prepare(pd.read_csv(args.features), args.win, durations)
+    durations = [int(d) for d in args.durations.split(",")]
+    if args.calib == "repos_sans_cligner":
+        durations += ["all"]
+    raw = pd.read_csv(args.features)
+    raw["score_raw"] = raw[args.score]
+    P = None
+    if args.ptp_channels:
+        P = np.load(args.ptp_channels)["P"].astype(np.float64)
+        if len(P) != len(raw):
+            raise SystemExit("ptp_channels et features n'ont pas le même nombre de fenêtres")
+    print(f"Score utilisé : {args.score} | calibration : {args.calib} | par canal : {P is not None}")
+    df = prepare(raw, args.win, durations, args.calib, P)
+    last = durations[-1]
 
     n_sess = df["session"].nunique()
-    n_cal = df.loc[df["z_all"].notna(), "session"].nunique()
+    n_cal = df.loc[df[f"z_{last}"].notna(), "session"].nunique()
     print(f"{df['participant_id'].nunique()} participant(s), {n_sess} session(s), "
           f"{n_cal} avec des données de calibration")
     print(df["kind"].value_counts().to_string())
 
-    per_part, per_type, demo = evaluate(df, durations, args.alpha)
+    per_part, per_type, demo = evaluate(df, durations, args.alpha, per_channel=P is not None)
     summary = summarise(per_part)
     per_part.to_csv(os.path.join(args.out, "metrics_by_participant.csv"), index=False)
     per_type.to_csv(os.path.join(args.out, "recall_by_type_by_participant.csv"), index=False)
     summary.to_csv(os.path.join(args.out, "summary.csv"), index=False)
 
     own = fig_thresholds(df, args.alpha, os.path.join(args.out, "fig1_seuils_individuels.png"))
-    pooled = fig_pr(df, os.path.join(args.out, "fig2_courbes_PR.png"))
-    type_tab = fig_types(per_type, [M0_FIXED, M0_OPT, "M1 calibré (tout le repos)"],
-                         os.path.join(args.out, "fig3_rappel_par_type.png"))
+    pooled = fig_pr(df, os.path.join(args.out, "fig2_courbes_PR.png"), f"z_{last}")
+    type_methods = [M0_FIXED, M0_OPT, m1_name(last)]
+    if P is not None:
+        type_methods.append(m1_name(last).replace("M1 calibré", "M1 par canal"))
+    type_tab = fig_types(per_type, type_methods, os.path.join(args.out, "fig3_rappel_par_type.png"))
     type_tab.to_csv(os.path.join(args.out, "recall_by_type.csv"))
     fig_calibration(summary, durations, os.path.join(args.out, "fig4_duree_calibration.png"))
 

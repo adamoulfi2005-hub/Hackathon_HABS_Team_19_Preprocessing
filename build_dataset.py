@@ -21,11 +21,12 @@ from __future__ import annotations
 import argparse
 import json
 import sys
+from fractions import Fraction
 from pathlib import Path
 
 import numpy as np
 import pandas as pd
-from scipy.signal import decimate, welch
+from scipy.signal import butter, resample_poly, sosfiltfilt, welch
 
 TASKS = ["artefact", "resting-state"]
 
@@ -63,10 +64,15 @@ def main() -> None:
     p.add_argument("--step", type=float, default=None,
                    help="pas entre deux fenêtres (s). Par défaut = --win (pas de chevauchement). "
                         "Ex. --step 0.5 donne ~7 fenêtres par consigne de 5 s au lieu de 2")
+    p.add_argument("--filter", action="store_true",
+                   help="reproduit le prétraitement HABS SANS l'ICA (Dataset paper, section Preprocessing) : "
+                        "T9/T10 exclues, passe-bande 0,5-48 Hz à phase nulle, re-référencement à la moyenne (CAR). "
+                        "Sorties suffixées _filtre")
     a = p.parse_args()
 
     load_bdf, labels = import_loader(a.repo), marker_labels(a.repo)
     X, meta, qc, ch_ref = [], [], [], None
+    rates_in = {}  # fréquence d'origine -> nb d'enregistrements (diagnostic)
     for pdir in sorted(d for d in (a.data / a.source).iterdir() if d.is_dir()):
         if a.participants and pdir.name not in a.participants:
             continue
@@ -80,6 +86,8 @@ def main() -> None:
                 print(f"-> {seg['file']}")
                 _, df, chans = load_bdf(pdir / seg["file"])
                 eeg_ch = chans.loc[chans["mne_type"] == "eeg", "bdf_label"].tolist()
+                if a.filter:  # comme HABS : T9 et T10 exclues avant filtrage
+                    eeg_ch = [c for c in eeg_ch if c not in ("T9", "T10")]
                 if ch_ref is None:
                     ch_ref = eeg_ch
                 common = [c for c in ch_ref if c in eeg_ch]
@@ -90,6 +98,14 @@ def main() -> None:
                     else df.reindex(columns=ch_ref).to_numpy(dtype=np.float64).T
                 del df
 
+                if a.filter:
+                    # Comme HABS : passe-bande 0,5-48 Hz à phase nulle (HABS : FIR style EEGLAB ;
+                    # ici Butterworth d'ordre 4 aller-retour, approximation), puis référence moyenne (CAR)
+                    sos = butter(4, [0.5, 48.0], btype="bandpass", fs=sf_in, output="sos")
+                    ok = ~np.isnan(eeg).any(axis=1)
+                    eeg[ok] = sosfiltfilt(sos, eeg[ok], axis=1)
+                    eeg[ok] = eeg[ok] - eeg[ok].mean(axis=0, keepdims=True)
+
                 q = channel_qc(np.nan_to_num(eeg), sf_in)
                 q.insert(0, "channel", ch_ref)
                 q.insert(0, "task", task)
@@ -97,10 +113,16 @@ def main() -> None:
                 q.insert(0, "participant_id", pdir.name)
                 qc.append(q)
 
-                factor = int(round(sf_in / a.sfreq))
-                eeg = decimate(eeg, factor, axis=1, zero_phase=True).astype(np.float32)
-                sf = sf_in / factor
-                n = int(a.win * sf)
+                # Rééchantillonnage EXACT vers --sfreq, quelle que soit la fréquence d'origine
+                # (l'ancienne version divisait par un entier arrondi : 1024 Hz -> 256 Hz au lieu
+                # de 250, donc des fenêtres de 512 points au lieu de 500 -> np.stack plantait)
+                rates_in[sf_in] = rates_in.get(sf_in, 0) + 1
+                if sf_in != a.sfreq:
+                    ratio = Fraction(a.sfreq) / Fraction(sf_in).limit_denominator(10000)
+                    eeg = resample_poly(eeg, ratio.numerator, ratio.denominator, axis=1)
+                eeg = eeg.astype(np.float32)
+                sf = float(a.sfreq)
+                n = int(round(a.win * sf))
                 t0 = seg["metadata_time_origin_s"]
                 for ev in m["events"]:
                     on = ev["onset_s"] - t0
@@ -119,11 +141,17 @@ def main() -> None:
                             })
 
     a.out.mkdir(parents=True, exist_ok=True)
+    print(f"\nFréquences d'origine (Hz -> nb d'enregistrements) : {rates_in}")
     X = np.stack(X)
-    np.savez_compressed(a.out / f"windows_{a.source}.npz", X=X, ch_names=np.array(ch_ref), sfreq=sf)
+    n_nan = int(np.isnan(X).any(axis=2).any(axis=1).sum())
+    if n_nan:
+        print(f"{n_nan} fenêtres ont au moins un canal manquant (rempli de NaN)")
+    tag = a.source + ("_filtre" if a.filter else "")
+    np.savez_compressed(a.out / f"windows_{tag}.npz", X=X, ch_names=np.array(ch_ref), sfreq=sf)
     meta = pd.DataFrame(meta)
-    meta.to_csv(a.out / f"windows_{a.source}.csv", index=False)
-    pd.concat(qc).to_csv(a.out / f"qc_channels_{a.source}.csv", index=False)
+    meta.to_csv(a.out / f"windows_{tag}.csv", index=False)
+    pd.concat(qc).to_csv(a.out / f"qc_channels_{tag}.csv", index=False)
+    print(f"Fichiers écrits : windows_{tag}.npz / .csv")
     print(f"\nX {X.shape}  ({X.nbytes / 1e6:.0f} Mo)  sfreq {sf} Hz")
     print(meta.groupby(["task", "label"]).size().to_string())
 

@@ -13,6 +13,8 @@ import numpy as np
 import pandas as pd
 from scipy.signal import welch
 from scipy.stats import kurtosis
+import warnings
+warnings.filterwarnings("ignore", category=RuntimeWarning)  # moyennes de canaux NaN
 
 # Électrodes frontales : les plus touchées par les clignements et mouvements des yeux
 FRONTAL = ["Fp1", "Fp2", "Fpz", "AF7", "AF8", "AF3", "AF4"]
@@ -28,21 +30,24 @@ def band_power(freqs, psd, lo, hi):
 def features_for_chunk(X, ch_names, sfreq):
     """X : (n_fenêtres, n_canaux, n_points) en µV -> DataFrame de caractéristiques."""
     X = X.astype(np.float64)
-    ptp = X.max(axis=2) - X.min(axis=2)  # amplitude crête-à-crête par canal (µV)
+    # Les canaux absents d'un enregistrement valent NaN : toutes les agrégations ignorent les NaN
+    ptp = np.nanmax(X, axis=2) - np.nanmin(X, axis=2)  # amplitude crête-à-crête par canal (µV)
     freqs, psd = welch(X, fs=sfreq, nperseg=min(256, X.shape[2]), axis=-1)
     frontal_idx = [i for i, c in enumerate(ch_names) if c in FRONTAL] or list(range(len(ch_names)))
-    return pd.DataFrame({
+    return ptp.astype(np.float32), pd.DataFrame({
         # Score utilisé par le rejet standard : le pire canal de la fenêtre
-        "ptp_max": ptp.max(axis=1),
-        "ptp_p90": np.percentile(ptp, 90, axis=1),
-        "ptp_median": np.median(ptp, axis=1),
+        "ptp_max": np.nanmax(ptp, axis=1),
+        "ptp_p90": np.nanpercentile(ptp, 90, axis=1),
+        "ptp_median": np.nanmedian(ptp, axis=1),
         # Basses fréquences sur l'avant du crâne -> yeux
-        "log_lowfreq_frontal": np.log10(band_power(freqs, psd[:, frontal_idx, :], 0.5, 4).mean(axis=1) + 1e-12),
+        "log_lowfreq_frontal": np.log10(np.nanmean(band_power(freqs, psd[:, frontal_idx, :], 0.5, 4), axis=1) + 1e-12),
         # Hautes fréquences sur tous les canaux -> muscles (mâchoire, déglutition)
-        "log_highfreq": np.log10(band_power(freqs, psd, 30, 80).mean(axis=1) + 1e-12),
+        # 30-45 Hz : la version PREPROCESSED est filtrée à 48 Hz, on garde la même bande partout
+        "log_highfreq": np.log10(np.nanmean(band_power(freqs, psd, 30, 45), axis=1) + 1e-12),
         # Pics isolés
-        "kurtosis_max": kurtosis(X, axis=2).max(axis=1),
-        "worst_channel": [ch_names[i] for i in ptp.argmax(axis=1)],
+        "kurtosis_max": np.nanmax(kurtosis(X, axis=2), axis=1),
+        "worst_channel": [ch_names[i] for i in np.nanargmax(ptp, axis=1)],
+        "n_missing_channels": np.isnan(ptp).sum(axis=1),
     })
 
 
@@ -55,8 +60,9 @@ def process_source(npz_path, csv_path):
     if len(meta) != X.shape[0]:
         raise ValueError(f"{csv_path}: {len(meta)} lignes mais {X.shape[0]} fenêtres dans {npz_path}")
     parts = [features_for_chunk(X[i:i + CHUNK], ch_names, sfreq) for i in range(0, X.shape[0], CHUNK)]
-    feats = pd.concat(parts, ignore_index=True)
-    return pd.concat([meta.reset_index(drop=True), feats], axis=1)
+    ptp = np.concatenate([p[0] for p in parts])
+    feats = pd.concat([p[1] for p in parts], ignore_index=True)
+    return pd.concat([meta.reset_index(drop=True), feats], axis=1), ptp, ch_names
 
 
 def main():
@@ -72,9 +78,11 @@ def main():
     for npz_path in npz_files:
         source = os.path.basename(npz_path)[len("windows_"):-len(".npz")]
         csv_path = os.path.join(args.db, f"windows_{source}.csv")
-        df = process_source(npz_path, csv_path)
+        df, ptp, ch_names = process_source(npz_path, csv_path)
         out = os.path.join(args.out, f"features_{source}.csv")
         df.to_csv(out, index=False)
+        # Amplitude crête-à-crête de chaque canal, pour la calibration par canal (evaluate.py --ptp-channels)
+        np.savez_compressed(os.path.join(args.out, f"ptp_channels_{source}.npz"), P=ptp, ch_names=np.array(ch_names))
         n_part = df["participant_id"].nunique()
         print(f"{source}: {len(df)} fenêtres, {n_part} participant(s) -> {out}")
 
