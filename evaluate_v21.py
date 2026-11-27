@@ -10,12 +10,14 @@ Bloc artefact : repos 1 (60 s) | 7 consignes de 5 s | repos 2 (60 s).
                   pour TOUTES les consignes -> 5 fenêtres par consigne
   - négatifs    : repos 2, nettoyé des clignements (variantes ci-dessous), ou non nettoyé
   - calibration : test A = début du repos 1 (5 à 60 s, jamais nettoyé)
-                  test B = repos sans cligner (10002) du resting-state, 30 premières s, même jour / autre jour
-                  variante C = resting-state sauf yeux fermés (alpha), tout, même jour / autre jour
+                  test B = repos sans cligner (10002) du resting-state, 10 et 30 premières s, même jour / autre jour
+                  (variante C retirée : le resting-state ne contient que 30 s sans cligner et 60 s yeux fermés,
+                  donc C sans les yeux fermés = B)
 Variantes de nettoyage du repos 2 :
   sans | 35, 50, 75 = détecteur Fp1/Fp2 à ce seuil (µV) | oeil_8 = clignements de l'eye-tracker recalé
   (seuls les participants recalés) | 50_8 = détecteur Fp1/Fp2 à 50 µV sur ces mêmes participants
-  Un participant qui garde moins de 20 fenêtres de repos 2 sort de la variante (ni seuil, ni test).
+  Un participant qui garde moins de 20 fenêtres de repos 2 ne sert plus au seuil ni aux fausses alarmes, mais reste
+  testé en sensibilité (correction du 27/11 après le test local).
 Méthodes (score = ptp_p90 de features.py) :
   M0 fixe 100 µV | M0 seuil unique (appris sur les autres participants)
   M1 global (score normalisé par la médiane/MAD de la calibration)
@@ -132,10 +134,12 @@ def contaminated(df, idx, times):
 
 
 def blink_flags(df, fp, fp_ok, oeil, oeil_ok):
-    """Pour chaque variante : True = fenêtre du repos 2 retirée. Renvoie aussi les participants exclus (< MIN_NEG)."""
+    """Pour chaque variante : True = fenêtre du repos 2 retirée.
+    Renvoie aussi, par variante, les participants hors sous-groupe (variantes « 8 recalés ») et ceux qui gardent
+    moins de MIN_NEG négatifs propres (correction du 27/11 après le test local : testés en sensibilité quand même)."""
     r2 = df.index[df["kind"] == "repos2"]
     sess = df.loc[r2, "session"]
-    flags, excluded = {}, {}
+    flags, subset, lowneg = {}, {}, {}
     for v in VARIANTS:
         f = pd.Series(False, index=df.index)
         if v in ("35", "50", "75", "50_8"):
@@ -150,11 +154,17 @@ def blink_flags(df, fp, fp_ok, oeil, oeil_ok):
                 if v == "oeil_8":
                     f.loc[r2] = contaminated(df, r2, {s: np.sort(g["t_s"].to_numpy()) for s, g in oeil.groupby("session")})
                 f.loc[r2[~sess.isin(oeil_ok)]] = True  # participant non recalé
+        subset[v] = set()
+        if v in ("oeil_8", "50_8"):  # variantes définies sur les seuls participants recalés
+            recal = set(df.loc[df["session"].isin(oeil_ok), "participant_id"])
+            subset[v] = set(df.loc[r2, "participant_id"]) - recal
         left = (~f.loc[r2]).groupby(df.loc[r2, "participant_id"]).sum()
-        excluded[v] = set(left.index[left < MIN_NEG])
-        f.loc[r2[df.loc[r2, "participant_id"].isin(excluded[v])]] = True
+        # Moins de MIN_NEG négatifs propres : le participant ne sert plus au seuil ni aux fausses alarmes,
+        # mais reste testé en sensibilité (son seuil vient des autres, sa calibration du repos 1)
+        lowneg[v] = set(left.index[left < MIN_NEG]) - subset[v]
+        f.loc[r2[df.loc[r2, "participant_id"].isin(lowneg[v] | subset[v])]] = True
         flags[v] = f
-    return flags, excluded
+    return flags, subset, lowneg
 
 
 # ---------------------------------------------------------------- calibration
@@ -212,14 +222,14 @@ def pseudo_trials(df, keep):
     return r["session"] + "_bloc" + r["bloc"].astype(str)
 
 
-def evaluate(df, methods, flags, excluded):
+def evaluate(df, methods, flags, subset):
     parts_all = sorted(df.loc[df["kind"] == "artefact", "participant_id"].unique())
     pos = df["kind"] == "artefact"
     trial_pos_p = df.loc[pos].groupby("trial")["participant_id"].first()
     trial_lab = df.loc[pos].groupby("trial")["label"].first()
     rows, type_rows = [], []
     for v in VARIANTS:
-        parts = [p for p in parts_all if p not in excluded[v]]
+        parts = [p for p in parts_all if p not in subset[v]]
         neg = (df["kind"] == "repos2") & ~flags[v]
         pt = pseudo_trials(df, ~flags[v])
         trial_neg_p = df.loc[pt.index].groupby(pt)["participant_id"].first()
@@ -260,7 +270,7 @@ def evaluate(df, methods, flags, excluded):
     return pd.DataFrame(rows), pd.DataFrame(type_rows)
 
 
-def summarise(per, df, methods, flags, excluded):
+def summarise(per, df, methods, flags, subset):
     out = []
     cols = {n: c for n, c, _ in methods}
     for (v, m), g in per.groupby(["nettoyage", "method"], sort=False):
@@ -273,7 +283,7 @@ def summarise(per, df, methods, flags, excluded):
         for metric in ["sens_fenetre", "sens_essai"]:
             d = gi.loc[common, metric] - ref.loc[common, metric]
             row[f"diff_{metric}_vs_M0"], row[f"diff_{metric}_bas"], row[f"diff_{metric}_haut"] = bootstrap_ci(d)
-        ok = ~df["participant_id"].isin(excluded[v])
+        ok = ~df["participant_id"].isin(subset[v])
         sub = df[ok & ((df["kind"] == "artefact") | ((df["kind"] == "repos2") & ~flags[v]))]
         row["auc_poolee"] = roc_auc(sub["kind"] == "artefact", sub[cols[m]])
         out.append(row)
@@ -346,26 +356,26 @@ def main():
     if args.blinks_oeil:
         oeil = pd.read_csv(args.blinks_oeil)
         oeil_ok = pd.read_csv(os.path.join(os.path.dirname(args.blinks_oeil), "blinks_oeil_sessions.csv"))["session"].tolist()
-    flags, excluded = blink_flags(df, fp, fp_ok, oeil, oeil_ok)
+    flags, subset, lowneg = blink_flags(df, fp, fp_ok, oeil, oeil_ok)
 
     print("\nCalibrations :")
     methods = [(M0_FIXED, "score_raw", 100.0), (M0_OPT, "score_raw", None)]
     for D in DURATIONS_A:
         methods += add_calibrated(df, P, f"A {D} s", calib_windows(df, "A", D))
-    for jour, lab in [("meme", "même jour"), ("autre", "autre jour")]:
-        methods += add_calibrated(df, P, f"B 30 s {lab}", calib_windows(df, "B", 30, jour))
-        methods += add_calibrated(df, P, f"C {lab}", calib_windows(df, "C", None, jour))
+    for D in (10, 30):  # 10 s : contrôle face à l'ancien protocole (ajouté après le test local)
+        for jour, lab in [("meme", "même jour"), ("autre", "autre jour")]:
+            methods += add_calibrated(df, P, f"B {D} s {lab}", calib_windows(df, "B", D, jour))
 
     # Nettoyage : fenêtres de repos 2 restantes par participant et par variante
     r2 = df["kind"] == "repos2"
     left = pd.DataFrame({v: (~flags[v][r2]).groupby(df.loc[r2, "participant_id"]).sum() for v in VARIANTS})
     left["taux_cligner_detecte"] = rate
     left.to_csv(os.path.join(args.out, "nettoyage_par_participant.csv"))
-    print(f"\nFenêtres de repos 2 restantes par participant (exclu de la variante si < {MIN_NEG}) :")
+    print(f"\nFenêtres de repos 2 restantes par participant (sous {MIN_NEG} : hors seuil et hors fausses alarmes) :")
     print(left.to_string())
 
-    per, per_type = evaluate(df, methods, flags, excluded)
-    summary = summarise(per, df, methods, flags, excluded)
+    per, per_type = evaluate(df, methods, flags, subset)
+    summary = summarise(per, df, methods, flags, subset)
     per.to_csv(os.path.join(args.out, "par_participant.csv"), index=False)
     per_type.to_csv(os.path.join(args.out, "par_type_par_participant.csv"), index=False)
     summary.to_csv(os.path.join(args.out, "resume.csv"), index=False)
@@ -385,7 +395,8 @@ def main():
             "diff_sens_fenetre_bas", "diff_sens_fenetre_haut", "sens_essai", "fp_essai",
             "diff_sens_essai_vs_M0", "auc_poolee"]
     for v in VARIANTS:
-        print(f"\n=== Nettoyage : {v} ({len(excluded[v])} participants exclus) ===")
+        print(f"\n=== Nettoyage : {v} ({len(subset[v])} hors sous-groupe ; {len(lowneg[v])} sans assez de négatifs "
+              f"propres, testés en sensibilité seulement : {sorted(lowneg[v])}) ===")
         print(summary.loc[summary["nettoyage"] == v, cols].round(3).to_string(index=False))
     print(f"\nFichiers écrits dans {args.out}")
 
