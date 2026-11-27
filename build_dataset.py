@@ -26,7 +26,7 @@ from pathlib import Path
 
 import numpy as np
 import pandas as pd
-from scipy.signal import resample_poly, welch
+from scipy.signal import oaconvolve, resample_poly, welch
 
 TASKS = ["artefact", "resting-state"]
 
@@ -52,6 +52,47 @@ def channel_qc(eeg: np.ndarray, sfreq: float) -> pd.DataFrame:
     })
 
 
+def eeglab_bandpass_kernel(srate: float, locutoff: float, hicutoff: float) -> np.ndarray:
+    """Coefficients du passe-bande d'EEGLAB pop_eegfiltnew (plugin firfilt), réglages par défaut.
+
+    Traduction de pop_eegfiltnew.m (ordre et bande de transition par défaut) et de firws.m
+    (sinc fenêtrée, fenêtre de Hamming, gain unitaire en continu)."""
+    fnyq = srate / 2
+    edges = np.array([locutoff, hicutoff], dtype=float)
+    max_tbw = np.array([edges[0], fnyq - edges[1]])   # bande de transition maximale possible
+    max_df = max_tbw.min()
+    df = min(max(edges[0] * 0.25, 2.0), max_df)        # heuristique d'EEGLAB (TRANSWIDTHRATIO = 0.25)
+    order = int(np.ceil(3.3 / (df / srate) / 2) * 2)    # fenêtre de Hamming, ordre pair
+    cutoffs = (edges + np.array([-df, df]) / 2) / srate # fréquences de coupure (-6 dB), en fraction de srate
+    m = np.arange(-order / 2, order / 2 + 1)
+    w = np.hamming(order + 1)
+
+    def kernel(f):  # firws.m / fkernel : sinc fenêtrée, normalisée à 1 en continu
+        b = np.empty_like(m)
+        nz = m != 0
+        b[~nz] = 2 * np.pi * f
+        b[nz] = np.sin(2 * np.pi * f * m[nz]) / m[nz]
+        b = b * w
+        return b / b.sum()
+
+    def spec_inv(b):  # firws.m / fspecinv : inversion spectrale
+        b = -b
+        b[len(b) // 2] += 1
+        return b
+
+    # passe-bas(f1) + passe-haut(f2) = coupe-bande, puis inversion = passe-bande (comme firws.m)
+    return spec_inv(kernel(cutoffs[0]) + spec_inv(kernel(cutoffs[1])))
+
+
+def eeglab_bandpass(x: np.ndarray, srate: float, locutoff: float, hicutoff: float) -> np.ndarray:
+    """Filtre chaque ligne de x (canaux x temps) comme EEGLAB firfilt : phase linéaire, délai compensé,
+    début et fin prolongés par la première et la dernière valeur. Convolution par oaconvolve (scipy)."""
+    b = eeglab_bandpass_kernel(srate, locutoff, hicutoff)
+    half = (len(b) - 1) // 2
+    xpad = np.pad(x, ((0, 0), (half, half)), mode="edge")
+    return oaconvolve(xpad, b[None, :], mode="valid", axes=1)
+
+
 def main() -> None:
     p = argparse.ArgumentParser()
     p.add_argument("--data", type=Path, required=True)
@@ -66,9 +107,10 @@ def main() -> None:
                         "Ex. --step 0.5 donne ~7 fenêtres par consigne de 5 s au lieu de 2")
     p.add_argument("--filter", action="store_true",
                    help="reproduit le prétraitement HABS SANS l'ICA (Dataset paper, section Preprocessing) : "
-                        "T9/T10 exclues, passe-bande FIR 0,5-48 Hz (filtre MNE, réglages par défaut : firwin, "
-                        "fenêtre de Hamming, phase nulle), re-référencement à la moyenne (CAR). "
-                        "Sorties suffixées _filtre. Demande MNE (pip install mne)")
+                        "T9/T10 exclues, passe-bande FIR 0,5-48 Hz identique à celui de HABS (EEGLAB "
+                        "pop_eegfiltnew : design firws, fenêtre de Hamming, phase linéaire avec compensation "
+                        "du délai, appliqué avec scipy.signal.oaconvolve), re-référencement à la moyenne (CAR). "
+                        "Sorties suffixées _filtre")
     p.add_argument("--bad-auto", action="store_true",
                    help="(avec --filter) détecte les canaux défectueux sur le resting-state de chaque session "
                         "(écart-type robuste > 5x ou < 1/10 de la médiane des canaux) et les exclut de la "
@@ -76,11 +118,6 @@ def main() -> None:
     a = p.parse_args()
     if a.bad_auto and not a.filter:
         p.error("--bad-auto s'utilise avec --filter")
-    if a.filter:
-        try:
-            from mne.filter import filter_data
-        except ImportError:
-            p.error("--filter demande MNE pour reproduire le filtre FIR de HABS : pip install mne")
 
     load_bdf, labels = import_loader(a.repo), marker_labels(a.repo)
     X, meta, qc, ch_ref = [], [], [], None
@@ -114,14 +151,12 @@ def main() -> None:
                 del df
 
                 if a.filter:
-                    # Comme HABS : passe-bande FIR 0,5-48 Hz à phase nulle, avec le filtre de MNE et ses
-                    # réglages par défaut (conçus pour imiter EEGLAB), puis référence moyenne (CAR).
+                    # Comme HABS : passe-bande 0,5-48 Hz d'EEGLAB pop_eegfiltnew (firws, Hamming, phase
+                    # linéaire avec compensation du délai, oaconvolve), puis référence moyenne (CAR).
                     # Ainsi, la seule différence avec PREPROCESSED est l'ICA.
                     eeg = np.array(eeg, dtype=np.float64, copy=True)  # pandas 3 renvoie un tableau en lecture seule
                     ok = ~np.isnan(eeg).any(axis=1)
-                    eeg[ok] = filter_data(eeg[ok], sfreq=sf_in, l_freq=0.5, h_freq=48.0, method="fir",
-                                          phase="zero", fir_window="hamming", fir_design="firwin",
-                                          verbose="ERROR")
+                    eeg[ok] = eeglab_bandpass(eeg[ok], sf_in, 0.5, 48.0)
                     if a.bad_auto:
                         key = (pdir.name, day)
                         if key not in bad_by_session:  # 1er fichier de la session = resting-state si dispo
