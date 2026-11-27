@@ -113,7 +113,7 @@ def main() -> None:
                         "Sorties suffixées _filtre")
     p.add_argument("--bad-auto", action="store_true",
                    help="(avec --filter) détecte les canaux défectueux sur le resting-state de chaque session "
-                        "(écart-type robuste > 5x ou < 1/10 de la médiane des canaux) et les exclut de la "
+                        "(écart-type robuste > 5x la médiane des canaux, ou < 0,1 µV = électrode morte) et les exclut de la "
                         "référence moyenne et des scores (NaN). Sorties suffixées _filtre_auto")
     a = p.parse_args()
     if a.bad_auto and not a.filter:
@@ -163,7 +163,9 @@ def main() -> None:
                             centred = eeg - np.nanmedian(eeg, axis=1, keepdims=True)
                             rstd = 1.4826 * np.nanmedian(np.abs(centred), axis=1)
                             ref = np.nanmedian(rstd[ok])
-                            bad = ok & ((rstd > 5 * ref) | (rstd < ref / 10))
+                            # Plate = électrode morte (< 0,1 µV). Pas de seuil relatif : Pz, POz, etc. sont naturellement faibles
+                            # car proches des références en ligne (Cz/CPz), d'après Kevin (HABS)
+                            bad = ok & ((rstd > 5 * ref) | (rstd < 0.1))
                             bad_by_session[key] = [ch_ref[i] for i in np.flatnonzero(bad)]
                             for i in np.flatnonzero(bad):
                                 bad_rows.append({"participant_id": pdir.name, "day": day, "detected_on": task,
