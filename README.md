@@ -1,121 +1,80 @@
-# HABS Neuro-AI Hackathon
+# Calibrer un seuil d'amplitude EEG sur chaque personne
 
-**Build advanced AI models on real EEG data and contribute to the next generation of neurotechnology.**
+**Équipe 19 · Neuro-AI Hackathon HABS 2026 (Université Paris-Saclay)** · Evan Yeh, Adam Oulfi · Mentor : Kévin Avrilla
+Thème : prétraitement des biosignaux · 📄 **[Rapport (PDF)](docs/rapport/Rapport_equipe19_HABS_FR.pdf)**
 
-Université Paris-Saclay · 2–30 November 2026 · [hackathon.habs.ai](https://hackathon.habs.ai/)
+## La question
 
-You write `process.py`. Run it on your own machine against data you download, or
-send it to one of our H100s when you want one. **The GPU is optional** — a lot of
-good work in this hackathon will never need it.
+Rejeter les fenêtres d'EEG dont l'amplitude crête-à-crête dépasse une valeur fixe (souvent 100 µV) est la méthode
+de nettoyage la plus simple. Mais l'amplitude de base varie d'une personne et d'une électrode à l'autre.
 
----
+> Dans quelle mesure une calibration individuelle de courte durée améliore-t-elle la détection des artefacts EEG
+> par seuillage crête-à-crête, par rapport à un seuil fixe conventionnel ?
 
-## 0 · Three accounts
+Données : le bloc « artefact » de **222 participants** HABS (60 s de repos, 7 parasites produits sur consigne,
+60 s de repos). Les seuils sont réglés à 95 % de spécificité sur les *autres* participants ; les fausses alarmes
+sont mesurées sur le 2e repos, que la calibration n'a pas vu, débarrassé de ses clignements.
 
-All free, all quick. Make them before anything else.
+## Ce que nous avons trouvé
 
-|   |   |
-| - | - |
-| [**GitHub**](https://github.com/signup) | Your team's code lives here, and it is what a GPU run is authorised against. |
-| [**Hugging Face**](https://huggingface.co/join) | Where you download the dataset from. |
-| **Slack** | Mentors, announcements, and where your team key comes back. We email you the invitation — there is no public join link. |
+| | Écart de sensibilité avec le meilleur seuil fixe |
+|---|---|
+| **Comparaison principale (fixée à l'avance)** : seuil par électrode calibré sur 30 s de repos brut | **−5,8 points** [−10,4 ; −1,3] |
+| Dont participants qui clignent beaucoup (analyse après coup) | −18,3 points [−25,8 ; −10,8] |
+| **Calibration sur un repos sans clignement, 60 s (exploratoire)** | **+13,1 points** [+8,7 ; +17,6], à fausses alarmes égales |
+| Calibration faite un autre jour | −16 à −18 points |
 
-## 1 · Setup, once
+**En une phrase :** une calibration individuelle n'aide que si le repos de calibration ne contient que ce que l'on
+considère comme normal. Sur un repos brut, la calibration apprend les clignements comme « normaux » et laisse passer
+les parasites.
 
-|   |   |
-| - | - |
-| **Copy this repo** | **Use this template** → *Create a new repository*. Call it anything, public or private. |
-| **Join Slack** | Accept the invitation we email you. Mentors, announcements and everyone else are there. Nothing to find: if it has not arrived, ask us. |
-| **DM `@HABS Bot` your repo** | Send your repo link, or `your-name/your-repo`. One message per team. Your **team key** and **results link** come back in that DM. Tell us even if you never plan to use a GPU: it is also how we know where your results belong. |
-| **Paste the key** | In [`.github/workflows/submit.yml`](.github/workflows/submit.yml), replace `PASTE-YOUR-TEAM-KEY-HERE`, keeping the quotes. Only needed for GPU runs. |
+![Figure 1 : écart par groupe de participants](docs/figures/fig1_groupes.png)
+![Figure 3 : écart selon la durée de calibration et la façon de juger](docs/figures/fig3_duree.png)
+![Figure 2 : sensibilité par type de parasite et seuil individuel](docs/figures/fig2_types_seuils.png)
 
-> **Do not rename or move the repository afterwards.** Your key is bound to its exact
-> address, so renaming it silently breaks GPU runs. If you must, tell `@HABS Bot` and
-> we will issue a new key.
-
-## 2 · The data
-
-📖 **[DATASET.md](DATASET.md)** — 355 participants, three tasks, EEG with ECG, skin
-conductance, respiration, gaze and pupil size, plus trial labels.
-**Read it before you write anything.**
-
-|   |   |
-| - | - |
-| [`sample/`](sample) | P001, day 1 — already here. Enough to write code against. |
-| [🤗 the full dataset](https://huggingface.co/datasets/HABSteam/multimodal-eeg-emotion) | Pull what you want onto your own machine: one file, one folder, or all 351 GB. |
-| `/data` | The whole dataset, mounted read-only on the GPU. Nothing to download. |
-
-Access is per person. Open the dataset page with a Hugging Face account, accept
-the terms, and HABS approves your request — so ask early, not the night before.
-
-```bash
-pip install huggingface_hub && hf auth login
-
-hf download HABSteam/multimodal-eeg-emotion --repo-type dataset --local-dir ./data \
-    --include "CURATED/P001/*"                 # one participant
-#   --include "CURATED/*/*resting-state*"      # one task, everyone
-#   --include "*.csv"                          # the tables only
-#   (no --include)                             # everything, 351 GB
-```
-
-This download is for working on your own machine. A GPU run needs none of it —
-`/data` is already mounted there.
-
-## 3 · Your code
-
-[`process.py`](process.py) is the only file you have to change.
-
-```python
-def process(data_dir: Path, out_dir: Path) -> None:
-```
-
-We call it once. `data_dir` is the dataset root, read-only and identical for every
-team. Everything you write into `out_dir` is kept and is yours.
-
-Put dependencies in [`requirements.txt`](requirements.txt) — CUDA and PyTorch are
-already in the image. For examples and setup instructions, see the
-[starting notebooks](starting_notebooks/README.md).
-
-## 4 · Run it on your machine
-
-This is the normal way to work, and for many projects it is the only way you need.
+## Reproduire les résultats
 
 ```bash
 pip install -r requirements.txt
-pip install "habs-hack[storage] @ git+https://github.com/HABS-BRAIN/habs-hack@main"
 
-habs run --data ./sample --out ./out
+# 1. Données brutes (CURATED) : blocs artefact et resting-state, environ 23 Go.
+#    Une commande par motif (hf download ne prend en compte qu'un seul --include).
+REPO=HABSteam/multimodal-eeg-emotion
+hf download $REPO --repo-type dataset --local-dir ./data --include "*.csv"
+hf download $REPO --repo-type dataset --local-dir ./data --include "CURATED/*/*artefact*"
+hf download $REPO --repo-type dataset --local-dir ./data --include "CURATED/*/*resting-state*"
+hf download $REPO --repo-type dataset --local-dir ./data --include "CURATED/*/*metadata.json"
+
+# 2. Prétraitement, scores, détection des clignements et protocole fixé à l'avance (environ 1 h 10)
+nohup bash run_final.sh > calcul_final.log 2>&1 &
+#    -> results/v21_final_sortie.txt : comparaison principale (−5,8 points)
+
+# 3. Analyse exploratoire (calibration sans clignement) et chiffres du rapport (environ 10 min chacun)
+python explo_calib_propre.py --features final/results/features_CURATED_filtre_auto.csv \
+  --ptp-channels final/results/ptp_channels_CURATED_filtre_auto.npz \
+  --blinks final/db/blinks_fp.csv --out results/explo_calib_propre
+python analyse_rapport.py              # toutes les méthodes, par type, seuils individuels -> results/rapport/
+python analyse_rapport.py --corrige    # contrôle de robustesse (étiquetage) -> results/rapport_corrige/
+python stats_rapport.py                # tous les chiffres du rapport -> results/rapport/chiffres_rapport.txt
+python figures_rapport.py              # figures 1 à 3 du rapport -> results/figures_rapport/
 ```
 
-Same contract, no queue. Worth doing before every submission.
+Aucune donnée de regard (eye-tracking) n'est utilisée, conformément à la consigne de HABS.
 
-## 5 · Run it on a GPU — optional
+## Les scripts
 
-Only if your work needs one: heavy training, or the whole 351 GB at once. Everything
-else belongs on your own machine, where the loop is faster anyway.
+| Script | Rôle |
+|---|---|
+| `build_dataset.py` | Filtre 0,5–48 Hz identique à celui de HABS (traduction de `pop_eegfiltnew` d'EEGLAB), exclusion des électrodes défectueuses, référence moyenne, fenêtres de 2 s (pas de 0,5 s) |
+| `features.py` | Amplitude crête-à-crête par électrode et score de chaque fenêtre (90e percentile sur les électrodes) |
+| `blinks_fp.py` | Détecteur de clignements sur Fp1/Fp2, figé avant le calcul |
+| `evaluate_v21.py` | Protocole d'évaluation fixé le 27/11 : seuils fixes et calibrés, validation *leave-one-participant-out*, IC bootstrap |
+| `explo_calib_propre.py` | Analyse exploratoire : calibration sur les seules fenêtres de repos sans clignement |
+| `analyse_rapport.py`, `stats_rapport.py`, `figures_rapport.py` | Tous les chiffres et figures du rapport |
+| `make_lots.py`, `merge_lots.py`, `run_final.sh` | Calcul par lots sur les 222 participants |
 
-**Actions** → **HABS** → **Run workflow**. That is the submission — pushing does not
-spend GPU time, so commit as often as you like. Jobs share a pool of H100s with every
-other team.
+Fichiers des premières étapes, non utilisés par le rapport : `evaluate.py` et `analysis.py` (premier protocole,
+abandonné), `extract_data.py`, `download_data.sh`, `process.py` (modèle du hackathon).
 
-|   |   |   |
-| - | - | - |
-| **build your image** | red here means `requirements.txt` | seconds |
-| **run on a GPU** | red here means your code; the log is your own output | minutes to an hour |
-
-
-## 6 · Your results
-
-Open them with your **results link**:
-
-- **[Azure Storage Explorer](https://azure.microsoft.com/products/storage/storage-explorer)**
-  → *Connect to a resource* → *Blob container* → *SAS URL* → paste.
-  `out/` holds a folder per job, `logs/` the full output.
-- or `export HABS_SAS='<your link>'`, then `habs status` · `habs watch` · `habs ls` ·
-  `habs logs` · `habs get`.
-
----
-
-**Stuck?** Contact your mentor on Slack.
-
-Good luck!
+Modèle de dépôt d'origine : [HABS-BRAIN/habs-hackathon-template](https://github.com/HABS-BRAIN/habs-hackathon-template)
+(description des données : [DATASET.md](DATASET.md)).

@@ -14,8 +14,7 @@ Bloc artefact : repos 1 (60 s) | 7 consignes de 5 s | repos 2 (60 s).
                   (variante C retirée : le resting-state ne contient que 30 s sans cligner et 60 s yeux fermés,
                   donc C sans les yeux fermés = B)
 Variantes de nettoyage du repos 2 :
-  sans | 35, 50, 75 = détecteur Fp1/Fp2 à ce seuil (µV) | oeil_8 = clignements de l'eye-tracker recalé
-  (seuls les participants recalés) | 50_8 = détecteur Fp1/Fp2 à 50 µV sur ces mêmes participants
+  sans | 35, 50, 75 = détecteur Fp1/Fp2 à ce seuil (µV). Aucune donnée de regard n'est utilisée (consigne de HABS).
   Un participant qui garde moins de 20 fenêtres de repos 2 ne sert plus au seuil ni aux fausses alarmes, mais reste
   testé en sensibilité (correction du 27/11 après le test local).
 Méthodes (score = ptp_p90 de features.py) :
@@ -33,7 +32,7 @@ sensibilité par fenêtre, nettoyage Fp1/Fp2 à 50 µV.
 Usage
   python evaluate_v21.py --features results/features_CURATED_filtre_auto.csv \
       --ptp-channels results/ptp_channels_CURATED_filtre_auto.npz \
-      --blinks db/blinks_fp.csv --blinks-oeil db/blinks_oeil.csv --out results/v21
+      --blinks db/blinks_fp.csv --out results/v21
 """
 import argparse
 import os
@@ -62,7 +61,7 @@ SHORT = {
     "Turn head from left to right": "Tête gauche-droite",
 }
 DURATIONS_A = [5, 10, 20, 30, 60]
-VARIANTS = ["sans", "35", "50", "75", "oeil_8", "50_8"]
+VARIANTS = ["sans", "35", "50", "75"]
 MAIN_VARIANT = "50"
 M0_FIXED, M0_OPT = "M0 fixe 100 µV", "M0 seuil unique"
 MAIN_METHOD = "A 30 s par électrode"
@@ -133,31 +132,21 @@ def contaminated(df, idx, times):
     return f
 
 
-def blink_flags(df, fp, fp_ok, oeil, oeil_ok):
+def blink_flags(df, fp, fp_ok):
     """Pour chaque variante : True = fenêtre du repos 2 retirée.
-    Renvoie aussi, par variante, les participants hors sous-groupe (variantes « 8 recalés ») et ceux qui gardent
-    moins de MIN_NEG négatifs propres (correction du 27/11 après le test local : testés en sensibilité quand même)."""
+    Renvoie aussi, par variante, les participants hors sous-groupe (aucun : conservé pour la compatibilité) et ceux
+    qui gardent moins de MIN_NEG négatifs propres (correction du 27/11 après le test local : testés en sensibilité
+    quand même)."""
     r2 = df.index[df["kind"] == "repos2"]
     sess = df.loc[r2, "session"]
     flags, subset, lowneg = {}, {}, {}
     for v in VARIANTS:
         f = pd.Series(False, index=df.index)
-        if v in ("35", "50", "75", "50_8"):
-            thr = 50 if v == "50_8" else int(v)
-            b = fp[fp["seuil_uV"].astype(str) == str(thr)]
+        if v in ("35", "50", "75"):
+            b = fp[fp["seuil_uV"].astype(str) == v]
             f.loc[r2] = contaminated(df, r2, {s: np.sort(g["t_s"].to_numpy()) for s, g in b.groupby("session")})
             f.loc[r2[~sess.isin(fp_ok)]] = True  # session non traitée -> repos 2 inutilisable
-        if v in ("oeil_8", "50_8"):
-            if oeil is None:
-                f.loc[r2] = True
-            else:
-                if v == "oeil_8":
-                    f.loc[r2] = contaminated(df, r2, {s: np.sort(g["t_s"].to_numpy()) for s, g in oeil.groupby("session")})
-                f.loc[r2[~sess.isin(oeil_ok)]] = True  # participant non recalé
         subset[v] = set()
-        if v in ("oeil_8", "50_8"):  # variantes définies sur les seuls participants recalés
-            recal = set(df.loc[df["session"].isin(oeil_ok), "participant_id"])
-            subset[v] = set(df.loc[r2, "participant_id"]) - recal
         left = (~f.loc[r2]).groupby(df.loc[r2, "participant_id"]).sum()
         # Moins de MIN_NEG négatifs propres : le participant ne sert plus au seuil ni aux fausses alarmes,
         # mais reste testé en sensibilité (son seuil vient des autres, sa calibration du repos 1)
@@ -330,7 +319,6 @@ def main():
     ap.add_argument("--features", required=True)
     ap.add_argument("--ptp-channels", required=True)
     ap.add_argument("--blinks", required=True, help="db/blinks_fp.csv (blinks_fp.py)")
-    ap.add_argument("--blinks-oeil", default=None, help="db/blinks_oeil.csv (blinks_oeil.py)")
     ap.add_argument("--out", required=True)
     ap.add_argument("--score", default="ptp_p90")
     args = ap.parse_args()
@@ -352,11 +340,7 @@ def main():
         print(f"Sessions non traitées par le détecteur (exclues des variantes nettoyées) : "
               f"{sorted(set(sess['session']) - set(fp_ok))}")
     rate = check_blink_consigne(df, fp, fp_ok)
-    oeil, oeil_ok = None, []
-    if args.blinks_oeil:
-        oeil = pd.read_csv(args.blinks_oeil)
-        oeil_ok = pd.read_csv(os.path.join(os.path.dirname(args.blinks_oeil), "blinks_oeil_sessions.csv"))["session"].tolist()
-    flags, subset, lowneg = blink_flags(df, fp, fp_ok, oeil, oeil_ok)
+    flags, subset, lowneg = blink_flags(df, fp, fp_ok)
 
     print("\nCalibrations :")
     methods = [(M0_FIXED, "score_raw", 100.0), (M0_OPT, "score_raw", None)]
