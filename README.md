@@ -72,8 +72,9 @@ No gaze (eye-tracking) data is used, following HABS instructions. Script comment
 | `analyse_rapport.py`, `stats_rapport.py`, `figures_rapport.py` | All numbers and figures of the report |
 | `make_lots.py`, `merge_lots.py`, `run_final.sh` | Batch computation over the 222 participants |
 
-Files from earlier stages, not used by the report: `evaluate.py` and `analysis.py` (first protocol, abandoned),
-`extract_data.py`, `download_data.sh`, `process.py` (hackathon template).
+Files from earlier stages, not used by the report, are in [`archive/`](archive): `evaluate.py` and `analysis.py`
+(first protocol, abandoned), `extract_data.py` and `download_data.sh`. `process.py` stays at the root because the
+hackathon template's GPU workflow calls it.
 
 Original template: [HABS-BRAIN/habs-hackathon-template](https://github.com/HABS-BRAIN/habs-hackathon-template)
 (data description: [DATASET.md](DATASET.md)).
