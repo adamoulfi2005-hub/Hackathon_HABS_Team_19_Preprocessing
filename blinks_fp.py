@@ -4,12 +4,11 @@ Règle (fixée le 27/11 avant tout calcul) :
   Fp1+Fp2 moyennées, signal brut CURATED, passe-bande Butterworth ordre 2 de 0,5 à 15 Hz (phase nulle).
   Clignement = pic de proéminence >= seuil (50 µV ; 35 et 75 µV en analyse de sensibilité),
   largeur 0,05 à 0,5 s, au moins 0,2 s entre deux pics.
-Validation (27/11, repos du bloc artefact, 8 participants dont le regard a pu être recalé, tolérance ±0,25 s) :
-  92 % des clignements vus par l'eye-tracker sont trouvés par ce détecteur (407/442) ;
-  75 % de ses détections sont confirmées par l'eye-tracker (407/545, borne basse : le détecteur oculaire en rate).
-  Recalage du regard : temps EEG = (temps regard - a) / (1 + b), a et b par participant (out/recalage_lineaire.csv).
+Contrôle (evaluate_v21.py) : part des fenêtres de la consigne « cligner » qui contiennent un clignement détecté.
+  Aucune donnée de regard n'est utilisée (consigne de HABS).
 
-Sert UNIQUEMENT à nettoyer les négatifs de Q1 (2e repos du bloc artefact). Jamais pour évaluer Q2.
+Sert UNIQUEMENT à nettoyer le 2e repos du bloc artefact (négatifs) et, dans l'analyse exploratoire, le repos de
+calibration. Il ne sert jamais à juger les méthodes.
 
 Valeurs manquantes : si Fp1 ou Fp2 en contient plus de 1 %, la session est marquée « non traitée »
 (evaluate_v21.py l'exclut des variantes nettoyées) ; en dessous, les trous sont comblés par interpolation

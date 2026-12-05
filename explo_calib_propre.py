@@ -54,7 +54,7 @@ def main():
     sess = pd.read_csv(os.path.join(os.path.dirname(a.blinks), "blinks_fp_sessions.csv"))
     ev.check_time_origin(df, sess)
     fp_ok = sess.loc[sess["traitee"].astype(str) == "True", "session"].tolist()
-    flags, subset, lowneg = ev.blink_flags(df, fp, fp_ok, None, [])
+    flags, subset, lowneg = ev.blink_flags(df, fp, fp_ok)
 
     # Clignements dans le repos 1 (même détecteur, 50 µV, même marge que le nettoyage du repos 2)
     b = fp[fp["seuil_uV"].astype(str) == "50"]

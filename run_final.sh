@@ -24,6 +24,6 @@ python merge_lots.py --lots final_lots/lot_*/ --out final
 echo "== évaluation finale : $(date +%H:%M)"
 python evaluate_v21.py --features final/results/features_CURATED_filtre_auto.csv \
   --ptp-channels final/results/ptp_channels_CURATED_filtre_auto.npz \
-  --blinks final/db/blinks_fp.csv --blinks-oeil db/blinks_oeil.csv \
+  --blinks final/db/blinks_fp.csv \
   --out results/v21_final | tee results/v21_final_sortie.txt
 echo "== fin : $(date +%H:%M)"
